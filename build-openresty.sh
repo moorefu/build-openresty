@@ -273,6 +273,18 @@ echo "==> Patching resty CLI for portability (${RESTY_CLI_DIR})"
 patch -d "${RESTY_CLI_DIR}" -p1 --fuzz=3 \
   < "${SCRIPT_DIR}/patches/resty-cli-portable.patch"
 
+# ngx_lua flush buf 补丁 (lua-nginx-module #2551): 上游自 #2518 起每次 ngx.flush()
+# 都从 r->pool 新分配一个 ngx_buf_t(80 B, 请求结束才释放), 长连接流式响应按
+# 4 KiB flush 一次时请求池以约 20 KiB/MiB 线性增长。补丁改为每个请求分配一次
+# (缓存在 ctx), 所有 flush chain link 共享它; 该 buf 不带 tag、永不进入
+# ctx->free_bufs, 因此 #2518 修复的"flush buf 仍在队列里就被回收"不会复现。
+# 应用在 configure 产物 build/ngx_lua-*/ (目录名随 OpenResty 版本变化, 用 glob 探测)。
+# 上游若已自行修复 (补丁不再适用), patch 会失败并中止构建, 需要人工核对。
+NGX_LUA_DIR="$(pwd)/$(find build -maxdepth 1 -type d -name 'ngx_lua-*' | head -1)"
+[ -d "${NGX_LUA_DIR}/src" ] || { echo "错误: 未找到 build/ngx_lua-*/src" >&2; exit 1; }
+echo "==> Patching ngx_lua flush chain (${NGX_LUA_DIR})"
+patch -d "${NGX_LUA_DIR}" -p1 < "${SCRIPT_DIR}/patches/ngx_lua-flush-buf.patch"
+
 # OpenResty 顶层 Makefile 里 lualib C 模块 (cjson/redis-parser/rds-parser/
 # resty-signal) 的 recipe 不继承 nginx 的 --with-cc-opt/--with-ld-opt; 这里把
 # 加固参数注入 recipe 变量 (不覆盖它们自带的 -O3)。模块统一用

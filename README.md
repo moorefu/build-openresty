@@ -307,7 +307,7 @@ L2 的吞吐数字来自共享 CI runner，波动较大，不作发布门槛；�
 
 ## 便携补丁说明
 
-`patches/` 存放两类补丁：
+`patches/` 存放三类补丁：
 
 **proxy_connect 的 nginx 1.31+ 适配（源码级）**：
 
@@ -333,6 +333,19 @@ OpenResty 的 configure 会把 resty 脚本的 `my $nginx_path;` patch 成硬编
    `getgrnam("nobody")` 失败（与 bin/openresty wrapper 同一套探测逻辑）；
    生成的 conf（含 `--main-conf`）已设置 `user` 时跳过注入，避免 duplicate。
 
+**ngx_lua flush buf 补丁（`ngx_lua-flush-buf.patch`，构建期应用于 configure 产物
+`build/ngx_lua-*/`）**：
+
+上游 lua-nginx-module 自 [#2518](https://github.com/openresty/lua-nginx-module/pull/2518)
+（合并提交 `84cc2015`，v0.10.32rc4 起）起，每次 `ngx.flush()` 都从 `r->pool`
+新分配一个 `ngx_buf_t`（x86_64 上 80 B），请求结束才释放
+（[#2551](https://github.com/openresty/lua-nginx-module/issues/2551)）。长时间的
+流式响应按小块 flush 时，worker 内存随 flush 次数线性增长（每 4 KiB flush 一次
+约 20 KiB/MiB）。补丁把 flush buf 改为每个请求只分配一次（缓存在
+`ctx->flush_buf`），所有 flush chain link 共享它；该 buf 不带 tag、永不进入
+`ctx->free_bufs`，#2518 修复的"flush buf 仍在队列里就被回收"不会复现。
+来源：issue #2551 正文建议的 diff（作者 niko），适配 v0.10.32rc8。
+
 此外还有两处打包期改写（非源码补丁，见 build-openresty.sh 注释）：
 
 1. patchelf 把 nginx/luajit 的 rpath 改写为 `$ORIGIN` 相对路径；
@@ -356,5 +369,6 @@ OpenResty 的 configure 会把 resty 脚本的 `my $nginx_path;` patch 成硬编
 ├── patches/proxy_connect_1311.patch       # proxy_connect 的 nginx 1.31+ 核心适配
 ├── patches/proxy_connect_module_1311.patch # proxy_connect 的模块侧适配
 ├── patches/resty-cli-portable.patch       # resty CLI 便携补丁（路径推导 + lua 搜索路径注入）
+├── patches/ngx_lua-flush-buf.patch         # ngx_lua flush buf 每请求一份（lua-nginx-module #2551）
 └── cache/                                 # 源码包缓存（git 忽略，离线构建用）
 ```
