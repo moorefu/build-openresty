@@ -9,6 +9,10 @@ on:
       release_version:
         required: true
         type: string
+      openresty_version:
+        required: false
+        type: string
+        default: ''
       openssl_version:
         required: false
         type: string
@@ -29,16 +33,27 @@ on:
         required: false
         type: boolean
         default: false
+      allow_existing_tag:
+        required: false
+        type: boolean
+        default: false
     outputs:
       release_version:
         value: ${{ jobs.prepare.outputs.release_version }}
+      openresty_version:
+        value: ${{ jobs.prepare.outputs.openresty_version }}
 
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version to build (e.g. 1.31.1.1)'
+        description: 'Distribution version: tag and artifact file names (e.g. 1.31.9.1.post1)'
         required: true
         type: string
+      openresty_version:
+        description: 'Upstream OpenResty version to build (empty = release_version)'
+        required: false
+        type: string
+        default: ''
       openssl_version:
         description: 'OpenSSL version'
         required: false
@@ -64,12 +79,18 @@ on:
         required: false
         type: boolean
         default: false
+      allow_existing_tag:
+        description: 'Allow rebuilding an existing tag (same-named assets are replaced)'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      release_version: ${{ steps.setup.outputs.version }}
+      release_version: ${{ steps.setup.outputs.release_version }}
+      openresty_version: ${{ steps.setup.outputs.openresty_version }}
       openssl_version: ${{ steps.setup.outputs.openssl_version }}
       pcre_version: ${{ steps.setup.outputs.pcre_version }}
       zlib_version: ${{ steps.setup.outputs.zlib_version }}
@@ -79,11 +100,36 @@ jobs:
 
       - name: Setup environment
         id: setup
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          OPENRESTY_VERSION: ${{ inputs.openresty_version }}
+          ALLOW_EXISTING_TAG: ${{ inputs.allow_existing_tag }}
+          OPENSSL_VERSION: ${{ inputs.openssl_version }}
+          PCRE_VERSION: ${{ inputs.pcre_version }}
+          ZLIB_VERSION: ${{ inputs.zlib_version }}
         run: |
-          echo "version=${{ inputs.release_version }}" >> $GITHUB_OUTPUT
-          echo "openssl_version=${{ inputs.openssl_version }}" >> $GITHUB_OUTPUT
-          echo "pcre_version=${{ inputs.pcre_version }}" >> $GITHUB_OUTPUT
-          echo "zlib_version=${{ inputs.zlib_version }}" >> $GITHUB_OUTPUT
+          # 发行版本: 只用于 tag 与产物文件名; 上游版本: 实际下载构建的 OpenResty
+          # 源码版本 (包内顶层目录随之命名)。二者不同即表示带下游补丁的发行。
+          if [[ ! "$RELEASE_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::非法的发行版本: $RELEASE_VERSION"; exit 1
+          fi
+          OPENRESTY_VERSION="${OPENRESTY_VERSION:-$RELEASE_VERSION}"
+          if [[ ! "$OPENRESTY_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}((a|b|rc)[0-9]+)?$ ]]; then
+            echo "::error::非法的 OpenResty 版本: $OPENRESTY_VERSION"; exit 1
+          fi
+          # 不覆盖已有正式发布: tag 已存在则中止, 除非显式允许重建同名 tag
+          if [ "$ALLOW_EXISTING_TAG" != "true" ] \
+             && git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_VERSION" >/dev/null 2>&1; then
+            echo "::error::tag $RELEASE_VERSION 已存在。请使用新的发行版本; 如确需重建同名 tag, 显式设置 allow_existing_tag=true"
+            exit 1
+          fi
+          {
+            echo "release_version=$RELEASE_VERSION"
+            echo "openresty_version=$OPENRESTY_VERSION"
+            echo "openssl_version=$OPENSSL_VERSION"
+            echo "pcre_version=$PCRE_VERSION"
+            echo "zlib_version=$ZLIB_VERSION"
+          } >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: prepare
@@ -103,14 +149,15 @@ jobs:
 
       - name: Build in manylinux container
         env:
-          BIND_VERSION: ${{ needs.prepare.outputs.release_version }}
+          BIND_VERSION: ${{ needs.prepare.outputs.openresty_version }}
+          DIST_VERSION: ${{ needs.prepare.outputs.release_version }}
           OS_VER: ${{ needs.prepare.outputs.openssl_version }}
           PCRE_VER: ${{ needs.prepare.outputs.pcre_version }}
           ZLIB_VER: ${{ needs.prepare.outputs.zlib_version }}
           ARCH: ${{ matrix.arch }}
         run: |
           docker run --rm \
-            -e BIND_VERSION -e OS_VER -e PCRE_VER -e ZLIB_VER -e ARCH \
+            -e BIND_VERSION -e DIST_VERSION -e OS_VER -e PCRE_VER -e ZLIB_VER -e ARCH \
             -v "$(pwd)":/workspace \
             -w /workspace \
             ${{ matrix.image }} \
@@ -128,7 +175,7 @@ jobs:
   # 目标发行版冒烟: 构建机是 CentOS 系 manylinux(root, 有 nobody 组), 天然
   # 覆盖不到 Debian/Ubuntu 的差异 (无 nobody 组) 和"干净机器上没有
   # /usr/local/openresty/lualib"的 cpath 缺陷。这里对发布产物做真机矩阵,
-  # 失败即阻断 release。
+  # 失败即阻断 release。centos:7 即真实的 glibc 2.17 用户空间。
   smoke-distros:
     needs: [prepare, build-linux]
     runs-on: ubuntu-latest
@@ -158,7 +205,8 @@ jobs:
       - name: Smoke test in ${{ matrix.image }} (root)
         env:
           IMAGE: ${{ matrix.image }}
-          OR_VERSION: ${{ needs.prepare.outputs.release_version }}
+          # 包内顶层目录按上游 OpenResty 版本命名
+          OR_VERSION: ${{ needs.prepare.outputs.openresty_version }}
         run: |
           # Docker Hub 匿名拉取偶发限流/超时, 先带重试拉取镜像
           for i in 1 2 3; do
@@ -218,7 +266,8 @@ jobs:
         timeout-minutes: 45
         shell: msys2 {0}
         env:
-          BIND_VERSION: ${{ needs.prepare.outputs.release_version }}
+          BIND_VERSION: ${{ needs.prepare.outputs.openresty_version }}
+          DIST_VERSION: ${{ needs.prepare.outputs.release_version }}
           ARCH: ${{ matrix.arch }}
         run: bash build-openresty-win.sh "$BIND_VERSION" "$ARCH"
 
@@ -251,7 +300,8 @@ jobs:
 
       - name: Build OpenResty (macOS)
         env:
-          BIND_VERSION: ${{ needs.prepare.outputs.release_version }}
+          BIND_VERSION: ${{ needs.prepare.outputs.openresty_version }}
+          DIST_VERSION: ${{ needs.prepare.outputs.release_version }}
           OS_VER: ${{ needs.prepare.outputs.openssl_version }}
           PCRE_VER: ${{ needs.prepare.outputs.pcre_version }}
           ZLIB_VER: ${{ needs.prepare.outputs.zlib_version }}
@@ -275,19 +325,29 @@ jobs:
       # actions/attest-build-provenance 需要 OIDC 与 attestation 写权限
       id-token: write
       attestations: write
+    env:
+      # VERSION: 发行版本 (tag 与产物文件名); OR_VERSION: 上游 OpenResty 版本
+      VERSION: ${{ needs.prepare.outputs.release_version }}
+      OR_VERSION: ${{ needs.prepare.outputs.openresty_version }}
+      OS_VER: ${{ needs.prepare.outputs.openssl_version }}
+      PCRE_VER: ${{ needs.prepare.outputs.pcre_version }}
+      ZLIB_VER: ${{ needs.prepare.outputs.zlib_version }}
+      MACOS_MIN: '11.0'
+      ALLOW_EXISTING_TAG: ${{ inputs.allow_existing_tag }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Set version
+      # prepare 之后 tag 仍可能被并发创建: 发版前再查一次, 不覆盖已有 Release
+      - name: Refuse to overwrite an existing tag
         run: |
-          echo "VERSION=${{ needs.prepare.outputs.release_version }}" >> $GITHUB_ENV
-          echo "OS_VER=${{ needs.prepare.outputs.openssl_version }}" >> $GITHUB_ENV
-          echo "PCRE_VER=${{ needs.prepare.outputs.pcre_version }}" >> $GITHUB_ENV
-          echo "ZLIB_VER=${{ needs.prepare.outputs.zlib_version }}" >> $GITHUB_ENV
-          echo "MACOS_MIN=11.0" >> $GITHUB_ENV
+          if [ "$ALLOW_EXISTING_TAG" != "true" ] \
+             && git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            echo "::error::tag $VERSION 已存在, 拒绝覆盖已有 Release (如确需重建, 显式设置 allow_existing_tag=true)"
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v4
 
@@ -310,6 +370,17 @@ jobs:
       - name: Compose release body with benchmark results
         run: |
           {
+            if ls patches/*.patch >/dev/null 2>&1; then
+              echo "## 补丁说明 (本发行版不是 OpenResty 官方原版发行包)"
+              echo
+              echo "由本仓库在 OpenResty ${OR_VERSION} 源码上应用下列补丁构建, 与 OpenResty 官方发行包内容不同。"
+              echo "各补丁是否实际应用于某个产物, 以包内 README.txt 的「下游源码补丁」一节为准。"
+              echo
+              # 补丁清单与逐项记录 (用途 / 来源 / 摘要 / 适用范围 / 移除条件) 的单一事实来源;
+              # 去掉一级标题, 其余标题降一级嵌入
+              sed -e '1d' -e 's/^## /### /' patches/README.md
+              echo
+            fi
             echo "## 基准测试结果"
             echo
             echo "共享 CI runner 上的参考数字, 波动较大, 仅供版本间粗对比。"
@@ -320,13 +391,16 @@ jobs:
             done
             echo "## 构建信息"
             echo
-            echo "- 构建提交: $(git rev-parse --short HEAD) $(git log -1 --pretty=%s)"
+            echo "- 上游 OpenResty: ${OR_VERSION} (包内顶层目录 openresty-${OR_VERSION}/)"
+            echo "- 发行版本: ${VERSION} (tag 与产物文件名)"
+            echo "- 构建提交: $(git rev-parse HEAD) $(git log -1 --pretty=%s)"
+            echo "- 构建工作流: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo "- 构建时间: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "- 依赖: OpenSSL ${OS_VER} / PCRE2 ${PCRE_VER} / zlib ${ZLIB_VER} (随包分发)"
             echo "- Linux 基线: glibc 2.17; macOS 基线: ${MACOS_MIN}"
             echo "- Linux 加固: stack protector / FORTIFY / 完整 RELRO (BIND_NOW, 含 LuaJIT 与 lualib C 模块)"
             echo "- 默认 conf 监听 8080; 不支持 Alpine/musl; resty/opm 需要 Perl"
-            echo "- 同名 tag 的资产可能被后续构建覆盖, 以上面的提交与时间为准"
+            echo "- 同名 tag 仅在显式设置 allow_existing_tag 重建时才会被覆盖, 以上面的提交与时间为准"
             echo
             echo "## 校验与来源"
             echo
@@ -338,7 +412,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          name: OpenResty ${{ env.VERSION }}
+          name: OpenResty ${{ env.VERSION }} (build-openresty 下游发行版)
           tag_name: ${{ env.VERSION }}
           make_latest: "${{ inputs.make_latest }}"
           prerelease: ${{ inputs.prerelease }}

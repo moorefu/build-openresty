@@ -3,6 +3,8 @@ set -e
 
 # Usage: ./build-openresty-mac.sh <version> [openssl-ver] [pcre-ver] [zlib-ver]
 # Example: ./build-openresty-mac.sh 1.31.1.1 3.5.6 10.47 1.3.2
+# 环境变量 DIST_VERSION: 发行版本 (只用于产物文件名, 默认同 <version>); 带下游补丁的
+# 发行必须给出新的、不可混淆的版本号 (CI 的 release_version 输入)。
 #
 # 在 macOS (GitHub Actions macos-15 arm64 / macos-15-intel x86_64) 上构建便携
 # OpenResty。与 Linux 版 (build-openresty.sh) 同一套便携化思路, 差异在 macOS
@@ -23,8 +25,9 @@ set -e
 #
 # 链接基线由 MACOSX_DEPLOYMENT_TARGET 控制 (默认 11.0, 即首个 arm64 版本;
 # clang/OpenSSL/LuaJIT 均遵循该变量), 产出可在 macOS >= 11.0 上运行。
-# 产出 openresty-<版本>-macos-<基线>-<架构>-openssl-<ssl版本>.tar.xz
+# 产出 openresty-<发行版本>-macos-<基线>-<架构>-openssl-<ssl版本>.tar.xz
 # (+ .sha256), 包内顶层目录为纯版本名, 布局与 Linux 包一致。
+# 下游源码补丁 (ngx_lua 等) 由 apply-ngx-lua-patches.sh 统一应用并记录, 详见 README。
 #
 # 内置 ngx_http_proxy_connect_module (CONNECT 正向代理); bin/openresty
 # wrapper 替换与默认 conf 的 lua_package_path 注入等改写与 Linux 版相同,
@@ -43,12 +46,30 @@ PREFIX=/usr/local/openresty   # 构建期前缀(绝对路径), 打包时转便�
 MACOS_MIN="${MACOS_MIN:-11.0}"
 export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
 
+# 发行版本: 只用于产物文件名 (与 CI 的 tag 一致), 默认与 OpenResty 版本相同。
+# 带下游补丁的发行必须给出新的、不可混淆的版本号; 包内目录仍用上游 $VERSION。
+DIST_VERSION="${DIST_VERSION:-$VERSION}"
+
 # ngx_http_proxy_connect_module 版本。
 PROXY_CONNECT_VER="${PROXY_CONNECT_VER:-v0.0.7}"
 PROXY_CONNECT_DIR="ngx_http_proxy_connect_module-${PROXY_CONNECT_VER#v}"
 
-# 本脚本所在目录（patches/ 存放 nginx 1.31+ 的适配补丁与 resty 便携补丁）
+# 本脚本所在目录（patches/ 存放 nginx 1.31+ 的适配补丁、resty 便携补丁与 ngx_lua 下游补丁）
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 下游源码补丁的应用结果 (apply-ngx-lua-patches.sh 写入, 打包时写进包内 README.txt)
+PATCH_SUMMARY="$(mktemp /tmp/.or-patch-summary.XXXXXX)"
+
+# 包内 README 的下游补丁清单: 只列实际应用的补丁
+patch_readme() {
+  local n=0 st name file sha note
+  while IFS='|' read -r st name file sha note; do
+    [ "$st" = "applied" ] || continue
+    echo "  - patches/$name.patch (sha256 $sha; 应用于 $note)"
+    n=$((n + 1))
+  done < "$PATCH_SUMMARY"
+  [ "$n" -gt 0 ] || echo "  (无: 所构建的 OpenResty 版本不需要下游补丁)"
+}
 
 # 补丁选择: nginx >= 1.31 用仓库 patches/ 适配补丁, 更早版本用模块自带补丁。
 # 纯算术比较, 不依赖 GNU sort -V (macOS 无)
@@ -205,12 +226,17 @@ echo "==> Patching resty CLI for portability (${RESTY_CLI_DIR})"
 patch -d "${RESTY_CLI_DIR}" -p1 --fuzz=3 \
   < "${SCRIPT_DIR}/patches/resty-cli-portable.patch"
 
+# ngx_lua 下游补丁 (lua-nginx-module #2551: flush buf 每请求一份), 与 Linux 版一致:
+# 共用脚本按 ngx_lua 源码形态决定应用 / 跳过 / 中止, 必须在 make 之前。
+NGX_LUA_PATCH_SUMMARY="$PATCH_SUMMARY" OR_VERSION="$VERSION" \
+  bash "${SCRIPT_DIR}/apply-ngx-lua-patches.sh" "$(pwd)"
+
 make -j"$NPROC"
 make install DESTDIR="$(pwd)/install"
 
 # ---------- 便携化打包 ----------
 log "便携化打包"
-DIST="openresty-$VERSION-macos-$MACOS_MIN-$ARCH-openssl-$OS_VER"
+DIST="openresty-$DIST_VERSION-macos-$MACOS_MIN-$ARCH-openssl-$OS_VER"
 INNER="openresty-$VERSION"
 STAGE="/tmp/.or-stage.$$"
 PKG="$STAGE/$INNER"
@@ -436,6 +462,7 @@ LUAJIT_COPYRIGHT="$(ls -d bundle/LuaJIT-*/COPYRIGHT 2>/dev/null | head -1)"
 # 不做 strip: macOS strip 与签名顺序耦合, 收益小, 风险不值
 cat > "$PKG/README.txt" <<EOF
 OpenResty $VERSION 便携版 (macOS $ARCH, macOS >= $MACOS_MIN)
+发行版本: $DIST_VERSION
 
 解压即用, 目标系统只需 macOS >= $MACOS_MIN, 无需安装任何依赖库:
   - OpenSSL $OS_VER / PCRE2 $PCRE_VER / zlib $ZLIB_VER / LuaJIT 以动态链接
@@ -465,6 +492,10 @@ OpenResty $VERSION 便携版 (macOS $ARCH, macOS >= $MACOS_MIN)
   lualib/  lua-resty-* 库
   site/    opm 安装目录 (lualib/pod/manifest)
   THIRD_PARTY_LICENSES.txt  第三方组件许可证
+
+下游源码补丁 (由 build-openresty 评审维护; 本包是在 OpenResty 官方源码上应用下游补丁的
+发行包, 不是 OpenResty 官方原版发行包; 补丁来源、适用范围与移除条件见仓库 README):
+$(patch_readme)
 EOF
 
 # ---------- L0: 构建自检 ----------
@@ -476,7 +507,7 @@ log "L0 构建自检 (nginx -V / -t)"
 # 共用 smoke-test.sh (8080 被占用时自动换用高位端口跑默认 conf 场景)
 # 提高文件描述符上限, 避免 worker_connections 触发 rlimit 告警
 ulimit -n 2048 2>/dev/null || true
-log "L1 冒烟测试 (默认conf/静态/Lua/TLS/CONNECT/resty)"
+log "L1 冒烟测试 (默认conf/静态/Lua/TLS/CONNECT/resty/ngx.flush)"
 bash "$SCRIPT_DIR/smoke-test.sh" "$PKG"
 
 # 冒烟会在包内留下运行时产物, 打包前清掉

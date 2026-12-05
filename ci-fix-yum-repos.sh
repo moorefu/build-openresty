@@ -52,16 +52,30 @@ else
   echo "==> aarch64: 保留镜像自带 base/updates/extras 源 (aliyun vault 无 aarch64)"
 fi
 
-# EPEL（提供 perl-Text-Template 等）：安装后把源切换到阿里云 epel-archive
+# EPEL（提供 perl-Text-Template 等）：切换到阿里云 epel-archive。
+# EPEL 7 已归档。旧版 epel-release 的 epel.repo 是 mirrorlist= + 注释掉的
+# download.fedoraproject.org；新版 (7-14, 2026-12 起进入 manylinux2014 镜像) 改成
+# metalink= 指向已失效的 metalink 服务, baseurl 则是占位符 download.example,
+# yum 会一直卡在这个不可达的源上。这里不依赖具体形态: 一律注释掉
+# metalink/mirrorlist, 启用 baseurl, 并把 EPEL 7 的已知地址前缀改写到 epel-archive。
+fix_epel_repos() {
+  local f
+  for f in /etc/yum.repos.d/epel.repo /etc/yum.repos.d/epel-testing.repo; do
+    [ -f "$f" ] || continue
+    # 注意分隔符: 模式里的 \| 是 BRE 交替, 不能再用 | 作 s 命令的分隔符
+    sed -i \
+      -e 's,^\(metalink\|mirrorlist\)=,#\1=,' \
+      -e 's|^#baseurl=|baseurl=|' \
+      -e 's#\(https\?://\)\(download\.example\|download\.fedoraproject\.org\|dl\.fedoraproject\.org\)/pub/epel/#\1mirrors.aliyun.com/epel-archive/#g' \
+      "$f"
+  done
+}
+
+# 镜像已预装 epel-release 时必须先改写, 否则下一步 yum 就会卡在坏源上
+fix_epel_repos
 yum install -y epel-release || true
-if [ -f /etc/yum.repos.d/epel.repo ]; then
-  sed -i 's|^mirrorlist=|#mirrorlist=|g' /etc/yum.repos.d/epel.repo
-  sed -i 's|^#baseurl=|baseurl=|g' /etc/yum.repos.d/epel.repo
-  sed -i 's|https://dl.fedoraproject.org/pub/epel/7|https://mirrors.aliyun.com/epel-archive/7|g' \
-      /etc/yum.repos.d/epel.repo
-  sed -i 's|http://dl.fedoraproject.org/pub/epel/7|https://mirrors.aliyun.com/epel-archive/7|g' \
-      /etc/yum.repos.d/epel.repo
-fi
+# 刚安装的 epel-release (若原先没有) 按同样规则改写
+fix_epel_repos
 
 # 清缓存并验证
 yum clean all >/dev/null 2>&1 || true

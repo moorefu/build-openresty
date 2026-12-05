@@ -13,6 +13,8 @@ set -e
 #   TLS 实例     → 自签证书 https 200
 #   代理实例     → ngx_http_proxy_connect_module 的 CONNECT 正向代理隧道
 #   resty CLI    → bin/resty 按脚本位置定位 nginx (验证便携补丁)
+#   flush 实例   → ngx.flush() 回归: 请求池不随 flush 次数增长、排队/同步 flush 字节完整、
+#                  客户端暂不读取与中途断开、TLS (lua-nginx-module #2551 的下游补丁)
 
 ROOT="${1:?Usage: $0 <包根目录>}"
 ROOT="$(cd "$ROOT" && pwd)"
@@ -26,6 +28,12 @@ PY="$(command -v python3 || command -v python || true)"
 if [ -z "$PY" ]; then
   PY="$(ls /opt/python/cp3*/bin/python3 2>/dev/null | head -1 || true)"
 fi
+# manylinux2014 的 PATH 上只有 python 2.7.5 (无 ssl.SSLContext), flush 回归的 TLS
+# 慢客户端场景需要更新的 python: 优先选带 SSLContext 的解释器
+if ! "$PY" -c 'import ssl; ssl.SSLContext' 2>/dev/null; then
+  PY3="$(ls /opt/python/cp3*/bin/python3 2>/dev/null | head -1 || true)"
+  [ -z "$PY3" ] || PY="$PY3"
+fi
 [ -n "$PY" ] || { echo "错误: 找不到 python, 无法探测端口" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "错误: 找不到 curl" >&2; exit 1; }
 
@@ -33,6 +41,7 @@ OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl || true)}"
 [ -n "$OPENSSL_BIN" ] || { echo "错误: 找不到 openssl 命令, 无法生成 TLS 测试证书" >&2; exit 1; }
 
 P_DEF=8080; P_HTTP=12411; P_LUA=12412; P_TLS=12413; P_CONN=12414
+P_FLUSH=12417; P_FLUSHQ=12418
 WORK="$(mktemp -d /tmp/or-smoke.XXXXXX)"
 # mktemp 创建的目录为 700, worker 默认以 nobody 运行会读不到 prefix 内文件
 chmod 755 "$WORK"
@@ -102,6 +111,42 @@ EOF
 http_get() {
   local url="$1"; shift
   curl -sf "$@" "$url"
+}
+
+# slow_client <端口> <路径> [tls]: 发出请求后停 0.5s 不读 (接收缓冲设得很小), 再读完
+# 全部响应; 输出其中的数据字节数 ('Z' 的个数)。python 2/3 均可。
+slow_client() {
+  "$PY" - "$1" "$2" "${3:-}" <<'PYEOF'
+import socket, ssl, sys, time
+
+port, path, tls = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+s.settimeout(30)
+s.connect(("127.0.0.1", port))
+if tls:
+    try:
+        ctx = ssl.create_default_context()
+    except AttributeError:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_SSLv23)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    s = ctx.wrap_socket(s)
+s.sendall(("GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+           % path).encode())
+time.sleep(0.5)
+data = bytearray()
+while True:
+    try:
+        buf = s.recv(65536)
+    except socket.timeout:
+        break
+    if not buf:
+        break
+    data += buf
+s.close()
+print(data.count(b"Z"))
+PYEOF
 }
 
 # 自定义 conf 的 Lua 搜索路径: 显式指向包内 (验证动态库/lua 库本身,
@@ -214,6 +259,73 @@ body="$(http_get "http://127.0.0.1:$P_LUA/hello")"
 body="$(http_get "http://127.0.0.1:$P_LUA/cjson")"
 [ "$body" = '{"ok":true}' ] || { echo "错误: lualib 下 cjson 不可用: $body" >&2; exit 1; }
 
+# ---------- ngx.flush() 回归用 location (TLS 实例与下方 flush 实例共用) ----------
+# 覆盖 lua-nginx-module #2551 的下游补丁 (flush buf 每请求只分配一次):
+#   /flush/leak    单请求内 n 次 ngx.flush(), 输出 worker RSS 增量 (KiB, 仅 Linux)
+#   /flush/stream  每块 4 KiB 'Z' 后 flush; forever=1 时持续到 flush 失败
+FLUSH_ROUNDS=256; FLUSH_CHUNK=4096; FLUSH_BYTES=$((FLUSH_ROUNDS * FLUSH_CHUNK))
+# FLUSH_N 可用环境变量覆盖 (仅用于本地快速试跑; 发布构建保持默认值)
+FLUSH_N="${FLUSH_N:-200000}"
+cat > "$WORK/flush-locations.conf" <<'EOF'
+default_type text/plain;
+
+location = /flush/leak {
+    content_by_lua_block {
+        local f = io.open("/proc/self/status")
+        if not f then
+            ngx.say("leak check unavailable")
+            return
+        end
+        f:close()
+        local function rss_kib()
+            local fh = assert(io.open("/proc/self/status"))
+            for line in fh:lines() do
+                local v = line:match("^VmRSS:%s+(%d+)")
+                if v then
+                    fh:close()
+                    return tonumber(v)
+                end
+            end
+            fh:close()
+        end
+        local n = tonumber(ngx.var.arg_n) or 200000
+        local wait = ngx.var.arg_wait == "1"
+        ngx.print("x")
+        ngx.flush(true)
+        local before = rss_kib()
+        for _ = 1, n do
+            -- 空转 flush 不应失败; 失败说明 flush 没有真正执行 (如被缓冲模式吞掉)
+            local ok, err = ngx.flush(wait)
+            if not ok then
+                ngx.say("flush-failed: ", err)
+                return
+            end
+        end
+        ngx.say(string.format("flushes=%d wait=%s rss_grew_kib=%d",
+                              n, tostring(wait), rss_kib() - before))
+    }
+}
+
+location = /flush/stream {
+    content_by_lua_block {
+        local wait = ngx.var.arg_wait == "1"
+        local chunk = string.rep("Z", 4096)
+        local rounds = 256
+        if ngx.var.arg_forever == "1" then
+            rounds = math.huge
+        end
+        for _ = 1, rounds do
+            ngx.print(chunk)
+            local ok, err = ngx.flush(wait)
+            if not ok then
+                ngx.log(ngx.WARN, "flush stream ended by: ", err)
+                return
+            end
+        end
+    }
+}
+EOF
+
 # ---------- TLS 实例 ----------
 TLSDIR="$WORK/tls"
 mkdir -p "$TLSDIR"
@@ -221,12 +333,15 @@ MSYS2_ARG_CONV_EXCL='/CN=localhost' \
 "$OPENSSL_BIN" req -x509 -newkey rsa:2048 -nodes -days 1 \
   -keyout "$TLSDIR/key.pem" -out "$TLSDIR/cert.pem" \
   -subj "/CN=localhost" >/dev/null 2>&1
-# listen 行需要 ssl 参数 (LISTEN_EXTRA 由 start_nginx 拼接)
-LISTEN_EXTRA=" ssl"
+# listen 行需要 ssl 参数 (LISTEN_EXTRA 由 start_nginx 拼接); sndbuf 调小使 ngx.flush()
+# 回归的"客户端暂不读取"场景下输出在 nginx 内排队
+LISTEN_EXTRA=" ssl sndbuf=32k"
 start_nginx tls "$P_TLS" 'ssl_certificate '"$TLSDIR"'/cert.pem;
     ssl_certificate_key '"$TLSDIR"'/key.pem;
-    location / { root html; }'
+    location / { root html; }
+    include '"$WORK"'/flush-locations.conf;'
 unset LISTEN_EXTRA
+TLS_PREFIX="$LAST_PREFIX"
 log "冒烟: TLS"
 body="$(http_get "https://127.0.0.1:$P_TLS/" -k)"
 [ "$body" = "or-smoke-tls" ] || { echo "错误: TLS 首页内容不符: $body" >&2; exit 1; }
@@ -249,5 +364,89 @@ body="$(http_get "http://127.0.0.1:$P_HTTP/" --proxytunnel -x "http://127.0.0.1:
 log "冒烟: resty CLI"
 out="$("$ROOT/bin/resty" -e 'io.write("resty-ok")')"
 [ "$out" = "resty-ok" ] || { echo "错误: resty CLI 输出不符: $out" >&2; exit 1; }
+
+# ---------- ngx.flush() 回归 (lua-nginx-module #2551 的下游补丁) ----------
+# 发布门禁, 与补丁应用脚本的形态判定相互独立: 即使补丁被误判跳过, 请求池的线性
+# 增长也会在这里被拦住。断言:
+#   (1) 单请求内 200000 次 ngx.flush() 不使请求池线性增长 (worker RSS 口径, 仅
+#       Linux; 修复前约增长 16000 KiB)
+#   (2) 同步 flush (ngx.flush(true)) 的响应字节完整
+#   (3) 客户端暂不读取时输出在 nginx 内排队 (多条 flush chain link 同时指向同一
+#       flush buf), 客户端恢复读取后字节完整 —— 调小监听 socket 的发送缓冲 (sndbuf) 强制排队
+#   (4) 客户端中途断开: 处理函数收到 flush 失败并正常退出, 错误日志无
+#       zero size buf / alert / crit / error
+# (2)~(4) 在 TLS 上重复; 非 Linux 平台跳过 (1)。
+start_nginx flush "$P_FLUSH" "include $WORK/flush-locations.conf;"
+FLUSH_PREFIX="$LAST_PREFIX"
+LISTEN_EXTRA=" sndbuf=32k"
+start_nginx flushq "$P_FLUSHQ" "include $WORK/flush-locations.conf;"
+unset LISTEN_EXTRA
+FLUSHQ_PREFIX="$LAST_PREFIX"
+
+flush_fail() { echo "错误: ngx.flush() 回归: $*" >&2; exit 1; }
+# flush_bytes_ok <文件> <说明>: 断言只含 FLUSH_BYTES 个 'Z'
+flush_bytes_ok() {
+  local n
+  n="$(tr -d 'Z' < "$1" | wc -c | tr -d ' ')"
+  [ "$n" = "0" ] || flush_fail "$2 含 $n 个非数据字节"
+  n="$(wc -c < "$1" | tr -d ' ')"
+  [ "$n" = "$FLUSH_BYTES" ] || flush_fail "$2 长度 $n, 期望 $FLUSH_BYTES"
+}
+# flush_log_ok <实例前缀> <说明>: 错误日志不得出现 zero size buf / alert / crit / error
+flush_log_ok() {
+  local bad
+  bad="$(grep -E 'zero size buf|\[(alert|crit|error)\]' "$1/logs/error.log" || true)"
+  [ -z "$bad" ] || { echo "错误: $2 的错误日志出现异常:" >&2; echo "$bad" >&2; exit 1; }
+}
+
+log "冒烟: ngx.flush() 回归 (请求池增长 / 字节完整 / 排队 / 客户端断开 / TLS)"
+if [ -r /proc/self/status ]; then
+  for wait in 0 1; do
+    out="$(http_get "http://127.0.0.1:$P_FLUSH/flush/leak?n=$FLUSH_N&wait=$wait")"
+    case "$out" in
+      *flush-failed:*) flush_fail "ngx.flush(wait=$wait) 不可用 (门禁未生效): $out" ;;
+    esac
+    grew="$(printf '%s' "$out" | sed -n 's/.*rss_grew_kib=\([0-9][0-9]*\).*/\1/p')"
+    [ -n "$grew" ] || flush_fail "泄漏检查无结果: $out"
+    [ "$grew" -lt $((FLUSH_N * 32 / 1024)) ] \
+      || flush_fail "$FLUSH_N 次 ngx.flush(wait=$wait) 使 worker RSS 增长 ${grew} KiB"
+    log "  ngx.flush(wait=$wait) x $FLUSH_N: worker RSS 增长 ${grew} KiB"
+  done
+else
+  log "  (非 Linux, 跳过请求池增长检查)"
+fi
+
+http_get "http://127.0.0.1:$P_FLUSH/flush/stream?wait=1" > "$WORK/flush-sync.txt"
+flush_bytes_ok "$WORK/flush-sync.txt" "同步 flush 响应"
+http_get "https://127.0.0.1:$P_TLS/flush/stream?wait=1" -k > "$WORK/flush-sync-tls.txt"
+flush_bytes_ok "$WORK/flush-sync-tls.txt" "TLS 同步 flush 响应"
+log "  同步 flush 字节完整 (明文与 TLS)"
+
+got="$(slow_client "$P_FLUSHQ" "/flush/stream?wait=0")"
+[ "$got" = "$FLUSH_BYTES" ] \
+  || flush_fail "客户端暂不读取后收到 $got 字节, 期望 $FLUSH_BYTES"
+if "$PY" -c 'import ssl; ssl.SSLContext' 2>/dev/null; then
+  got="$(slow_client "$P_TLS" "/flush/stream?wait=0" tls)"
+  [ "$got" = "$FLUSH_BYTES" ] \
+    || flush_fail "TLS 客户端暂不读取后收到 $got 字节, 期望 $FLUSH_BYTES"
+  log "  排队 flush 字节完整 (明文与 TLS)"
+else
+  log "  排队 flush 字节完整 (明文; python 无 ssl.SSLContext, 跳过 TLS)"
+fi
+
+# forever=1 的流一直输出到 flush 失败; curl --max-time 1 到时断开连接
+curl -s --max-time 1 -o /dev/null \
+  "http://127.0.0.1:$P_FLUSH/flush/stream?wait=1&forever=1" || true
+curl -sk --max-time 1 -o /dev/null \
+  "https://127.0.0.1:$P_TLS/flush/stream?wait=1&forever=1" || true
+sleep 0.3
+for pair in "flush:$FLUSH_PREFIX" "tls:$TLS_PREFIX"; do
+  grep -Eq 'flush stream ended by: (client aborted|nginx output filter error)' \
+    "${pair#*:}/logs/error.log" \
+    || flush_fail "${pair%%:*} 实例在客户端断开后未记录 flush 失败"
+  flush_log_ok "${pair#*:}" "${pair%%:*} 实例"
+done
+flush_log_ok "$FLUSHQ_PREFIX" "flushq 实例"
+log "  客户端中途断开后处理函数正常退出, 错误日志无异常 (明文与 TLS)"
 
 log "冒烟测试全部通过"

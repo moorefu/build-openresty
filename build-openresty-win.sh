@@ -3,9 +3,14 @@ set -e
 
 # Usage: ./build-openresty-win.sh <version> [arch]
 # Run inside MSYS2 MINGW64/MINGW32 shell
+# DIST_VERSION env: release version used in the artifact file name (defaults to
+# <version>); a release carrying downstream patches must use a new, unambiguous one.
 #
 # Delegates to OpenResty's own util/build-win32.sh and util/package-win32.sh
 # for a build process that matches upstream's tested Windows configuration.
+#
+# Downstream source patches for the bundled ngx_lua are applied by the shared
+# apply-ngx-lua-patches.sh (same logic as the Linux/macOS builds).
 #
 # CI Windows runner 上 MinGW gcc 偶发编译挂死(单个 gcc 调用中途永久停止
 # 输出, 本地无法复现), 因此构建主体包了输出停滞看门狗 + 整体重试:
@@ -13,7 +18,7 @@ set -e
 #     进程树并按失败处理(增量回显日志保持 CI 可观测)
 #   - 依赖源码包下载带 gzip 完整性校验与重试, 避免半截包被后续尝试复用
 #   - 失败自动清理源码树从头重试, 最多 3 次
-# 打包后自动做解包冒烟(静态 + Lua, 验证 nginx.exe/LuaJIT 可用)。
+# 打包后自动做解包冒烟(静态 + Lua + ngx.flush, 验证 nginx.exe/LuaJIT 可用)。
 
 VERSION="${1:?Usage: $0 <version> [arch]}"
 ARCH="${2:-x86_64}"
@@ -23,8 +28,27 @@ PROXY_CONNECT_VER="${PROXY_CONNECT_VER:-v0.0.7}"
 # GitHub archive tarball 的顶层目录会去掉 tag 名前导的 v（v0.0.7 -> 0.0.7）
 PROXY_CONNECT_DIR="ngx_http_proxy_connect_module-${PROXY_CONNECT_VER#v}"
 
-# 本脚本所在目录（patches/ 存放 nginx 1.31+ 的适配补丁）
+# 本脚本所在目录（patches/ 存放 nginx 1.31+ 的适配补丁、resty 便携补丁与 ngx_lua 下游补丁）
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 发行版本: 只用于产物文件名 (与 CI 的 tag 一致), 默认与 OpenResty 版本相同。
+# 带下游补丁的发行必须给出新的、不可混淆的版本号; 包内目录仍用上游 $VERSION。
+DIST_VERSION="${DIST_VERSION:-$VERSION}"
+
+# 下游源码补丁的应用结果 (apply-ngx-lua-patches.sh 写入, 打包时写进包内 README.txt)。
+# win-patch-apply.sh 与本脚本在同一 MSYS2 bash 环境运行, /tmp 路径直接沿用。
+PATCH_SUMMARY="$(mktemp /tmp/.or-patch-summary.XXXXXX)"
+
+# 包内 README 的下游补丁清单: 只列实际应用的补丁
+patch_readme() {
+  local n=0 st name file sha note
+  while IFS='|' read -r st name file sha note; do
+    [ "$st" = "applied" ] || continue
+    echo "  - patches/$name.patch (sha256 $sha; 应用于 $note)"
+    n=$((n + 1))
+  done < "$PATCH_SUMMARY"
+  [ "$n" -gt 0 ] || echo "  (无: 所构建的 OpenResty 版本不需要下游补丁)"
+}
 
 # 补丁选择（与 build-openresty.sh 相同）：
 #   nginx >= 1.31（OpenResty 1.31.x+）：核心已内置 CONNECT 请求行解析，
@@ -152,7 +176,9 @@ attempt_build() {
 
   # Fix 5: 集成 ngx_http_proxy_connect_module。
   # 1) 给 configure 注入 --add-module（绝对路径，避免相对路径在 build/ 内解析错误）；
-  # 2) 在 make 之前调用 win-patch-apply.sh 给 nginx 核心和模块打补丁。
+  # 2) 在 make 之前调用 win-patch-apply.sh 给 nginx 核心、模块与内置 ngx_lua 打补丁。
+  #    ngx_lua 下游补丁走三个平台共用的 apply-ngx-lua-patches.sh (此处的 cwd 是
+  #    OpenResty 源码根目录, 与上游 util/build-win32.sh 执行 make 的位置一致)。
   if [ "${PROXY_CONNECT_NEW_NGINX}" = "1" ]; then
     cat > win-patch-apply.sh <<EOF
 #!/bin/bash
@@ -162,6 +188,7 @@ echo "==> Patching nginx core at \${NGINX_SRC} (${PROXY_CONNECT_PATCH})"
 patch -d "\${NGINX_SRC}" -p1 < "${SCRIPT_DIR}/patches/${PROXY_CONNECT_PATCH}" || exit 1
 echo "==> Patching proxy_connect module for nginx 1.31+"
 patch -d "\$(pwd)/../${PROXY_CONNECT_DIR}" -p1 < "${SCRIPT_DIR}/patches/proxy_connect_module_1311.patch" || exit 1
+NGX_LUA_PATCH_SUMMARY="${PATCH_SUMMARY}" OR_VERSION="${VERSION}" DIST_VERSION="${DIST_VERSION}" bash "${SCRIPT_DIR}/apply-ngx-lua-patches.sh" "\$(pwd)" || exit 1
 EOF
   else
     cat > win-patch-apply.sh <<EOF
@@ -170,6 +197,7 @@ set -e
 NGINX_SRC="\$(pwd)/\$(find build -maxdepth 1 -type d -name 'nginx-*' | head -1)"
 echo "==> Patching nginx core at \${NGINX_SRC} (${PROXY_CONNECT_PATCH})"
 patch -d "\${NGINX_SRC}" -p1 < "\$(pwd)/../${PROXY_CONNECT_DIR}/patch/${PROXY_CONNECT_PATCH}" || exit 1
+NGX_LUA_PATCH_SUMMARY="${PATCH_SUMMARY}" OR_VERSION="${VERSION}" DIST_VERSION="${DIST_VERSION}" bash "${SCRIPT_DIR}/apply-ngx-lua-patches.sh" "\$(pwd)" || exit 1
 EOF
   fi
   chmod +x win-patch-apply.sh
@@ -222,6 +250,8 @@ BUILD_OK=0
 for attempt in 1 2 3; do
   log "构建尝试 ${attempt}/3"
   cd "$ROOT_DIR"
+  # 每次尝试都从干净源码树重新应用下游补丁, 摘要文件随之清空, 避免重试后重复记录
+  : > "$PATCH_SUMMARY"
   rc=0
   attempt_build || rc=$?
   if [ "$rc" = "0" ]; then
@@ -264,6 +294,7 @@ cd /d "%~dp0"
 EOF
 cat > "$PKG_DIR/README.txt" <<EOF
 OpenResty $VERSION 便携版 (Windows $ARCH, MSYS2)
+发行版本: $DIST_VERSION
 
 运行:
   start.bat          # 自动切到包目录并启动 (可在任意目录双击)
@@ -273,6 +304,10 @@ OpenResty $VERSION 便携版 (Windows $ARCH, MSYS2)
 - resty.bat / resty 是 Perl 脚本, 需要系统安装 Perl (如 Strawberry Perl)
 - Windows 构建基于 MSYS2 工具链, 适合开发/测试/轻量场景
 - 第三方组件许可证见 THIRD_PARTY_LICENSES.txt
+
+下游源码补丁 (由 build-openresty 评审维护; 本包是在 OpenResty 官方源码上应用下游补丁的
+发行包, 不是 OpenResty 官方原版发行包; 补丁来源、适用范围与移除条件见仓库 README):
+$(patch_readme)
 
 Windows 官方构建的已知限制:
   - 仅支持 select/poll IO 模型, 不支持 IOCP; 高并发场景不建议用于生产
@@ -319,20 +354,22 @@ LUAJIT_COPYRIGHT="$(ls -d bundle/LuaJIT-*/COPYRIGHT 2>/dev/null | head -1)"
 unix2dos -q "$PKG_DIR/start.bat" "$PKG_DIR/README.txt" "$PKG_DIR/THIRD_PARTY_LICENSES.txt"
 zip -q "$ZIPFILE" "$PKG_DIR/start.bat" "$PKG_DIR/README.txt" "$PKG_DIR/THIRD_PARTY_LICENSES.txt"
 
-DIST="openresty-${VERSION}-windows-${ARCH}-msys2"
+DIST="openresty-${DIST_VERSION}-windows-${ARCH}-msys2"
 mv "$ZIPFILE" "../${DIST}.zip"
 cd ..
 sha256sum "${DIST}.zip" > "${DIST}.zip.sha256"
 
 # ---------- 解包冒烟 ----------
 # 解包 zip 产物再验证: 官方 win 包编译期 prefix 为空, nginx 以 cwd 为
-# prefix, 天然便携。断言静态页 + Lua content (后者验证 LuaJIT 运行时加载)。
+# prefix, 天然便携。断言静态页 + Lua content (后者验证 LuaJIT 运行时加载),
+# 以及单请求内大量 ngx.flush() 可正常完成 (功能验证; Windows 无 /proc, 不做
+# 内存增长门禁)。
 # 注意: nginx.exe 在 CI 的 msys2 shell 里前台运行会阻塞 bash, 必须 & 后台
 # 启动; curl 探测加 --max-time 防连接挂起。
 WPORT=18480
 cleanup_smoke() { taskkill //F //IM nginx.exe >/dev/null 2>&1 || true; }
 trap cleanup_smoke EXIT
-log "解包冒烟验证 (静态 + Lua, 端口 $WPORT)"
+log "解包冒烟验证 (静态 + Lua + ngx.flush, 端口 $WPORT)"
 VERIFY=".or-win-verify.$$"
 rm -rf "$VERIFY"; mkdir "$VERIFY"
 unzip -q "${DIST}.zip" -d "$VERIFY"
@@ -349,6 +386,20 @@ http {
     listen 127.0.0.1:$WPORT;
     location = /s { default_type text/plain; return 200 "win-smoke-static-ok"; }
     location = /lua { default_type text/plain; content_by_lua_block { ngx.print("win-smoke-lua-ok") } }
+    location = /flush {
+      default_type text/plain;
+      content_by_lua_block {
+        ngx.send_headers()  -- 还没有任何输出时 ngx.flush() 会返回 "nothing to flush"
+        for _ = 1, 50000 do
+          local ok, err = ngx.flush(true)
+          if not ok then
+            ngx.print("win-smoke-flush-failed: ", err)
+            return
+          end
+        end
+        ngx.print("win-smoke-flush-ok")
+      }
+    }
   }
 }
 EOF
@@ -370,6 +421,8 @@ body="$(curl -sf --max-time 5 "http://127.0.0.1:$WPORT/s")"
 [ "$body" = "win-smoke-static-ok" ] || { echo "ERROR: static assertion failed: $body" >&2; exit 1; }
 body="$(curl -sf --max-time 5 "http://127.0.0.1:$WPORT/lua")"
 [ "$body" = "win-smoke-lua-ok" ] || { echo "ERROR: lua assertion failed: $body" >&2; exit 1; }
+body="$(curl -sf --max-time 60 "http://127.0.0.1:$WPORT/flush")"
+[ "$body" = "win-smoke-flush-ok" ] || { echo "ERROR: ngx.flush assertion failed: $body" >&2; exit 1; }
 log "解包冒烟通过"
 ./nginx.exe -p . -s quit >/dev/null 2>&1 || true
 sleep 1

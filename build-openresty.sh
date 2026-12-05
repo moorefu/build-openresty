@@ -3,6 +3,8 @@ set -e
 
 # Usage: ./build-openresty.sh <version> [openssl-ver] [pcre-ver] [zlib-ver] [arch]
 # Example: ./build-openresty.sh 1.31.1.1 3.5.6 10.47 1.3.2 x86_64
+# 环境变量 DIST_VERSION: 发行版本 (只用于产物文件名, 默认同 <version>); 带下游补丁的
+# 发行必须给出新的、不可混淆的版本号 (CI 的 release_version 输入)。
 #
 # 在 manylinux2014 (glibc 2.17) 容器内运行, 构建便携的 OpenResty:
 # OpenSSL/PCRE2/zlib/LuaJIT 全部动态链接, 对应 .so 随包分发 ——
@@ -11,11 +13,12 @@ set -e
 # (DT_RPATH), 解压到任意目录即用, 目标机器只需 glibc >= 2.17。
 # 编译加固: 栈保护 + FORTIFY + 完整 RELRO (BIND_NOW), 覆盖 nginx/依赖库/
 # LuaJIT/lualib C 模块; 随包共享库 strip。
-# 产出 openresty-<版本>-linux-glibc2.17-<架构>-openssl-<ssl版本>.tar.xz (+ .sha256),
+# 产出 openresty-<发行版本>-linux-glibc2.17-<架构>-openssl-<ssl版本>.tar.xz (+ .sha256),
 # 包内顶层目录为纯版本名: openresty-<版本>/{bin,lib,nginx,luajit,lualib,site}。
 #
 # 内置 ngx_http_proxy_connect_module（CONNECT 正向代理支持），
 # 可用环境变量 PROXY_CONNECT_VER / PROXY_CONNECT_PATCH 覆盖模块版本与补丁。
+# 下游源码补丁 (ngx_lua 等) 由 apply-ngx-lua-patches.sh 统一应用并记录, 详见 README。
 #
 # 便携化的打包期改写:
 #   1. nginx/luajit 二进制 rpath -> $ORIGIN 相对路径 (patchelf)
@@ -37,13 +40,32 @@ ZLIB_VER="${4:-1.3.2}"
 ARCH="${5:-$(uname -m)}"
 PREFIX=/usr/local/openresty   # 构建期前缀(绝对路径), 打包时转便携
 
+# 发行版本: 只用于产物文件名 (与 CI 的 tag 一致), 默认与 OpenResty 版本相同。
+# 带下游补丁的发行必须给出新的、不可混淆的版本号, 不得复用已有 tag/归档名表示
+# 不同的制品。包内顶层目录、nginx -V 等仍使用上游 $VERSION (Runtime 目录契约)。
+DIST_VERSION="${DIST_VERSION:-$VERSION}"
+
 # ngx_http_proxy_connect_module 版本。
 PROXY_CONNECT_VER="${PROXY_CONNECT_VER:-v0.0.7}"
 # GitHub archive tarball 的顶层目录会去掉 tag 名前导的 v（v0.0.7 -> 0.0.7）
 PROXY_CONNECT_DIR="ngx_http_proxy_connect_module-${PROXY_CONNECT_VER#v}"
 
-# 本脚本所在目录（patches/ 存放 nginx 1.31+ 的适配补丁与 resty 便携补丁）
+# 本脚本所在目录（patches/ 存放 nginx 1.31+ 的适配补丁、resty 便携补丁与 ngx_lua 下游补丁）
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 下游源码补丁的应用结果 (apply-ngx-lua-patches.sh 写入, 打包时写进包内 README.txt)
+PATCH_SUMMARY="$(mktemp /tmp/.or-patch-summary.XXXXXX)"
+
+# 包内 README 的下游补丁清单: 只列实际应用的补丁
+patch_readme() {
+  local n=0 st name file sha note
+  while IFS='|' read -r st name file sha note; do
+    [ "$st" = "applied" ] || continue
+    echo "  - patches/$name.patch (sha256 $sha; 应用于 $note)"
+    n=$((n + 1))
+  done < "$PATCH_SUMMARY"
+  [ "$n" -gt 0 ] || echo "  (无: 所构建的 OpenResty 版本不需要下游补丁)"
+}
 
 # 补丁选择：
 #   nginx >= 1.31（OpenResty 1.31.x+）：核心已内置 CONNECT 请求行解析，
@@ -126,16 +148,19 @@ command -v patchelf >/dev/null 2>&1 || { echo "错误: 需要 patchelf" >&2; exi
 
 # OpenSSL 3.x 的 Configure 额外依赖 IPC::Cmd/Text::Template/Time::Piece(epel 提供)。
 # 注意: CI 中先运行了 ci-fix-yum-repos.sh 修复 CentOS7 EOL 源; 本地构建若
-# yum 失败, 参照该脚本换源。EPEL7 已 EOL, 源切到阿里云 epel-archive。
+# yum 失败, 先运行该脚本。EPEL 7 已归档, 这里与 ci-fix-yum-repos.sh 用同一条规则
+# 改写 epel.repo (注释 metalink/mirrorlist、启用 baseurl、地址改写到阿里云
+# epel-archive), 兼容新旧两版 epel-release 的文件形态。
 if [ "${OS_VER%%.*}" = "3" ]; then
   yum install -y epel-release || true
-  if [ -f /etc/yum.repos.d/epel.repo ]; then
-    sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
-           -e 's|^#baseurl=|baseurl=|' \
-           -e 's|download.fedoraproject.org/pub/epel/7|mirrors.aliyun.com/epel-archive/7|g' \
-           -e 's|dl.fedoraproject.org/pub/epel/7|mirrors.aliyun.com/epel-archive/7|g' \
-           /etc/yum.repos.d/epel.repo || true
-  fi
+  for f in /etc/yum.repos.d/epel.repo /etc/yum.repos.d/epel-testing.repo; do
+    [ -f "$f" ] || continue
+    sed -i \
+      -e 's,^\(metalink\|mirrorlist\)=,#\1=,' \
+      -e 's|^#baseurl=|baseurl=|' \
+      -e 's#\(https\?://\)\(download\.example\|download\.fedoraproject\.org\|dl\.fedoraproject\.org\)/pub/epel/#\1mirrors.aliyun.com/epel-archive/#g' \
+      "$f" || true
+  done
   yum install -y perl-devel perl-IPC-Cmd perl-Text-Template perl-Time-Piece || true
   # OpenSSL 3.5+ 要求 Text::Template >= 1.46, EPEL7 仓库只有 1.45,
   # 不满足时从 CPAN 镜像装单文件模块兜底
@@ -273,17 +298,13 @@ echo "==> Patching resty CLI for portability (${RESTY_CLI_DIR})"
 patch -d "${RESTY_CLI_DIR}" -p1 --fuzz=3 \
   < "${SCRIPT_DIR}/patches/resty-cli-portable.patch"
 
-# ngx_lua flush buf 补丁 (lua-nginx-module #2551): 上游自 #2518 起每次 ngx.flush()
-# 都从 r->pool 新分配一个 ngx_buf_t(80 B, 请求结束才释放), 长连接流式响应按
-# 4 KiB flush 一次时请求池以约 20 KiB/MiB 线性增长。补丁改为每个请求分配一次
-# (缓存在 ctx), 所有 flush chain link 共享它; 该 buf 不带 tag、永不进入
-# ctx->free_bufs, 因此 #2518 修复的"flush buf 仍在队列里就被回收"不会复现。
-# 应用在 configure 产物 build/ngx_lua-*/ (目录名随 OpenResty 版本变化, 用 glob 探测)。
-# 上游若已自行修复 (补丁不再适用), patch 会失败并中止构建, 需要人工核对。
-NGX_LUA_DIR="$(pwd)/$(find build -maxdepth 1 -type d -name 'ngx_lua-*' | head -1)"
-[ -d "${NGX_LUA_DIR}/src" ] || { echo "错误: 未找到 build/ngx_lua-*/src" >&2; exit 1; }
-echo "==> Patching ngx_lua flush chain (${NGX_LUA_DIR})"
-patch -d "${NGX_LUA_DIR}" -p1 < "${SCRIPT_DIR}/patches/ngx_lua-flush-buf.patch"
+# ngx_lua 下游补丁 (lua-nginx-module #2551: flush buf 每请求一份)。共用脚本按 ngx_lua
+# 源码的实际形态决定应用 / 跳过 / 中止, Linux/macOS/Windows 三平台行为一致; 详见
+# apply-ngx-lua-patches.sh 与 patches/README.md。应用在 configure 产物
+# build/ngx_lua-*/ 上, 必须在 make 之前。实际应用了补丁时 DIST_VERSION 必须区别于
+# 上游版本 (共用脚本检查), 避免与官方原版 / 既往发行同名不同内容。
+NGX_LUA_PATCH_SUMMARY="$PATCH_SUMMARY" OR_VERSION="$VERSION" \
+  bash "${SCRIPT_DIR}/apply-ngx-lua-patches.sh" "$(pwd)"
 
 # OpenResty 顶层 Makefile 里 lualib C 模块 (cjson/redis-parser/rds-parser/
 # resty-signal) 的 recipe 不继承 nginx 的 --with-cc-opt/--with-ld-opt; 这里把
@@ -324,7 +345,7 @@ make install DESTDIR="$(pwd)/install"
 # ---------- 便携化打包 ----------
 # 包内顶层目录用纯版本名 openresty-<version>, 压缩包文件名保留平台/依赖版本后缀
 log "便携化打包"
-DIST="openresty-$VERSION-linux-glibc2.17-$ARCH-openssl-$OS_VER"
+DIST="openresty-$DIST_VERSION-linux-glibc2.17-$ARCH-openssl-$OS_VER"
 INNER="openresty-$VERSION"
 STAGE="/tmp/.or-stage.$$"
 rm -rf "$STAGE"; mkdir -p "$STAGE"
@@ -586,6 +607,7 @@ EOT
 
 cat > "$STAGE/$INNER/README.txt" <<EOF
 OpenResty $VERSION 便携版 (Linux $ARCH, glibc >= 2.17)
+发行版本: $DIST_VERSION
 
 解压即用, 除 glibc >= 2.17 与系统自带 libgcc_s 外无需安装任何依赖库
 (不支持 Alpine 等 musl 系统):
@@ -618,6 +640,10 @@ Debian/Ubuntu 以 root 启动时, wrapper 会自动探测组名并注入
   lualib/  lua-resty-* 库
   site/    opm 安装目录 (lualib/pod/manifest)
   THIRD_PARTY_LICENSES.txt  第三方组件许可证
+
+下游源码补丁 (由 build-openresty 评审维护; 本包是在 OpenResty 官方源码上应用下游补丁的
+发行包, 不是 OpenResty 官方原版发行包; 补丁来源、适用范围与移除条件见仓库 README):
+$(patch_readme)
 EOF
 
 # ---------- L0: 构建自检 ----------
@@ -670,8 +696,8 @@ check_ldd "$STAGE/$INNER/luajit/bin/luajit" \
   "$STAGE/$INNER/lib" "$STAGE/$INNER/luajit/lib"
 
 # ---------- L1: 冒烟测试 ----------
-# 多配置实例(默认conf/静态/Lua/TLS/CONNECT/resty)的 HTTP 级断言, 详见 smoke-test.sh
-log "L1 冒烟测试 (默认conf/静态/Lua/TLS/CONNECT/resty)"
+# 多配置实例(默认conf/静态/Lua/TLS/CONNECT/resty/ngx.flush)的 HTTP 级断言, 详见 smoke-test.sh
+log "L1 冒烟测试 (默认conf/静态/Lua/TLS/CONNECT/resty/ngx.flush)"
 bash "$SCRIPT_DIR/smoke-test.sh" "$STAGE/$INNER"
 
 # 冒烟与 nginx -t 会在包内留下运行时产物: logs/ 下的日志与

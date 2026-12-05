@@ -24,6 +24,9 @@
 
 ## 构建产物
 
+文件名中的 `<版本>` 是**发行版本**（与 Release tag 一致）；包内顶层目录用的是
+**上游 OpenResty 版本**（Runtime 目录契约）：
+
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
 | Linux x86_64 | `openresty-<版本>-linux-glibc2.17-x86_64-openssl-<SSL版本>.tar.xz` | LuaJIT 动态库随包，rpath 定位 |
@@ -34,8 +37,14 @@
 
 每个压缩包均附带同名 `.sha256` 校验文件；Release 另附汇总的 `SHA256SUMS`
 与 GitHub 构建来源证明（attestation），可用 `gh attestation verify` 校验。
+
+> 本仓库的发行包都在 OpenResty 官方源码上应用了补丁，**不是 OpenResty 官方原版
+> 发行包**。带下游源码修复的发行必须使用新的、不可混淆的发行版本（如
+> `1.31.9.1.post1`），构建与 CI 都会拒绝"应用了补丁却沿用上游版本号"。补丁清单、
+> 来源、SHA-256、适用范围与移除条件见 [`patches/README.md`](patches/README.md)。
+
 Linux 包内顶层目录为纯版本名
-`openresty-<版本>/`，采用 OpenResty 标准布局：
+`openresty-<上游版本>/`，采用 OpenResty 标准布局：
 
 ```
 openresty-<版本>/
@@ -184,6 +193,9 @@ docker run --rm -v "$(pwd)":/work -w /work \
 | 5 | 目标架构 | `uname -m` |
 
 依赖源码包会优先复用 `cache/` 目录（便于离线/本地构建），CI 冷启动时自动下载。
+环境变量 `DIST_VERSION` 指定发行版本（只用于产物文件名，默认同 OpenResty 版本）；
+所构建的版本会被应用下游源码修复补丁时必须设置，且不得与上游版本相同
+（见 [`patches/README.md`](patches/README.md)）。
 构建还依赖 patchelf（打包时把 rpath 改写为 `$ORIGIN` 相对路径）：manylinux 镜像
 已预装；缺失时脚本自动从 [patchelf 官方 release](https://github.com/NixOS/patchelf)
 下载对应架构的二进制（glibc 2.17 可运行），再不行则源码编译兜底。
@@ -257,7 +269,7 @@ macOS 版机制对应（`@loader_path` = dyld 运行时解析的"引用者自身
 （依赖 Strawberry Perl + mingw 工具链，详见 workflow）。脚本在官方
 `util/build-win32.sh` / `util/package-win32.sh` 基础上做了少量环境适配
 （MSYS2 perl 的 `$OS` 判断、`cmd /c` 路径转换、mingw32 挂载点、zlib 下载 HTTPS
-化），并注入 proxy_connect 模块。打包后自动做解包冒烟（静态页 + Lua）。
+化），并注入 proxy_connect 模块。打包后自动做解包冒烟（静态页 + Lua + `ngx.flush()`）。
 
 ### 构建过程中的自动验证（三层）
 
@@ -280,6 +292,10 @@ L1 冒烟的实例分组：
 | TLS | 自签证书启动，https 连接内容断言 |
 | CONNECT | `--proxytunnel` 经代理隧道访问静态实例，验证 proxy_connect 模块 |
 | resty CLI | `bin/resty -e` 输出断言（验证便携路径推导与 lua 路径注入） |
+| ngx.flush() | 单请求 200000 次 `ngx.flush()` 的 worker RSS 增量上限（仅 Linux）；同步 flush 与"客户端暂不读取时排队"两种场景的字节完整性；客户端中途断开后处理函数正常退出、日志无 `zero size buf` / alert / crit / error；后三项在 TLS 上重复 |
+
+`ci-smoke-distro.sh` 在目标发行版容器里（只依赖 bash）做同样的 `ngx.flush()` 请求
+内存门禁；Windows 解包冒烟做 `ngx.flush()` 功能验证。
 
 L2 的吞吐数字来自共享 CI runner，波动较大，不作发布门槛；只设极宽的残废检测
 下限（500 req/s，正常吞吐的零头），防止构建配置错误产出性能崩坏的二进制还
@@ -292,22 +308,37 @@ L2 的吞吐数字来自共享 CI runner，波动较大，不作发布门槛；�
 - **手动触发**（workflow_dispatch）：在 Actions 页面运行，填写参数即可。
 - **被其他工作流调用**（workflow_call）：作为可复用构建发布流程。
 
+主要输入：
+
+| 输入 | 含义 |
+| --- | --- |
+| `release_version` | 发行版本：Release tag 与产物文件名，如 `1.31.9.1.post1` |
+| `openresty_version` | 上游 OpenResty 版本（实际构建的源码版本），留空则同 `release_version` |
+| `allow_existing_tag` | 默认 `false`：tag 已存在即中止，不覆盖已有 Release；仅在确需重建同名 tag 时显式打开 |
+| `make_latest` / `prerelease` | Release 标记 |
+
 构建矩阵为 Linux x86_64 + Linux aarch64 + macOS arm64 + macOS x86_64（Intel）
 + Windows x86_64/x86。Linux 构建完成后还会跑目标发行版冒烟矩阵
 （`centos:7`、`rockylinux:9-minimal`、`debian:11/12-slim`、
 `ubuntu:20.04/24.04`，均以 root 启动 x86_64 产物），覆盖 Debian 系缺少
-`nobody` 组、以及干净环境没有 `/usr/local/openresty/lualib` 这两类只在
-容器里暴露的问题。全部通过后自动创建 GitHub Release（tag 为 OpenResty
-版本号）并上传全部产物、汇总 `SHA256SUMS` 与构建来源证明
-（`actions/attest-build-provenance`）；冒烟矩阵失败会阻断 release。
-可通过 `make_latest` / `prerelease` 输入控制 Release 标记。
+`nobody` 组、干净环境没有 `/usr/local/openresty/lualib` 这两类只在
+容器里暴露的问题；`centos:7` 即真实的 glibc 2.17 用户空间。全部通过后自动
+创建 GitHub Release（tag 为发行版本）并上传全部产物、汇总 `SHA256SUMS` 与
+构建来源证明（`actions/attest-build-provenance`）；冒烟矩阵失败会阻断 release。
+Release 说明嵌入 `patches/README.md`，并声明本发行版不是 OpenResty 官方原版
+发行包。
 
 > 以 `workflow_call` 复用时，调用方需允许 `id-token: write` 与
 > `attestations: write` 权限，否则 release 的 provenance 步骤会失败。
 
 ## 便携补丁说明
 
-`patches/` 存放三类补丁：
+`patches/` 存放两类补丁，清单与逐项记录（来源、SHA-256、应用顺序、适用范围、
+移除条件）见 [`patches/README.md`](patches/README.md)：
+
+- **构建适配补丁**：接入内置模块与便携化所需，随构建长期存在；
+- **下游源码修复补丁**：针对上游组件缺陷的临时修复，待上游修复进入 OpenResty
+  发布包后移除。
 
 **proxy_connect 的 nginx 1.31+ 适配（源码级）**：
 
@@ -333,18 +364,23 @@ OpenResty 的 configure 会把 resty 脚本的 `my $nginx_path;` patch 成硬编
    `getgrnam("nobody")` 失败（与 bin/openresty wrapper 同一套探测逻辑）；
    生成的 conf（含 `--main-conf`）已设置 `user` 时跳过注入，避免 duplicate。
 
-**ngx_lua flush buf 补丁（`ngx_lua-flush-buf.patch`，构建期应用于 configure 产物
-`build/ngx_lua-*/`）**：
+**下游源码修复补丁（临时，由 `apply-ngx-lua-patches.sh` 统一应用）**：
 
-上游 lua-nginx-module 自 [#2518](https://github.com/openresty/lua-nginx-module/pull/2518)
-（合并提交 `84cc2015`，v0.10.32rc4 起）起，每次 `ngx.flush()` 都从 `r->pool`
-新分配一个 `ngx_buf_t`（x86_64 上 80 B），请求结束才释放
-（[#2551](https://github.com/openresty/lua-nginx-module/issues/2551)）。长时间的
-流式响应按小块 flush 时，worker 内存随 flush 次数线性增长（每 4 KiB flush 一次
-约 20 KiB/MiB）。补丁把 flush buf 改为每个请求只分配一次（缓存在
-`ctx->flush_buf`），所有 flush chain link 共享它；该 buf 不带 tag、永不进入
-`ctx->free_bufs`，#2518 修复的"flush buf 仍在队列里就被回收"不会复现。
-来源：issue #2551 正文建议的 diff（作者 niko），适配 v0.10.32rc8。
+应用对象是 OpenResty 内置组件的源码（configure 产物），待上游修复进入 OpenResty
+发布包后移除。脚本按目标源码的**实际形态**判定应用 / 跳过 / 中止，不按版本号，
+三个平台行为一致；每个补丁输出一行 `applied|…` / `skipped|…` 摘要，实际应用的
+补丁连同 SHA-256 写进包内 `README.txt`。
+
+- `ngx_lua-flush-buf.patch`：`ngx.flush()` 的 flush buf 每请求只分配一次
+  （[lua-nginx-module #2551](https://github.com/openresty/lua-nginx-module/issues/2551)）。
+  自 [#2518](https://github.com/openresty/lua-nginx-module/pull/2518)（v0.10.32rc4 起）
+  每次调用都从 `r->pool` 新分配一个 `ngx_buf_t`，请求结束才释放，流式响应的内存
+  随 flush 次数线性增长（每 4 KiB flush 一次约 20 KiB/MiB）。补丁改为每请求分配
+  一次并缓存在 `ctx->flush_buf`；该 buf 仍不带 tag、不进入 `ctx->free_bufs`，
+  #2518 修复的问题不会复现。
+
+完整的补丁记录（用途、来源、SHA-256、应用顺序、适用范围、移除条件、发行版本
+命名规则）见 [`patches/README.md`](patches/README.md)，该文件同时嵌入 Release 说明。
 
 此外还有两处打包期改写（非源码补丁，见 build-openresty.sh 注释）：
 
@@ -362,13 +398,15 @@ OpenResty 的 configure 会把 resty 脚本的 `my $nginx_path;` patch 成硬编
 ├── build-openresty.sh                     # Linux 构建脚本（manylinux2014 容器内运行）
 ├── build-openresty-mac.sh                 # macOS 构建脚本（原生运行，install_name_tool 便携化）
 ├── build-openresty-win.sh                 # Windows 构建脚本（MSYS2 环境运行，官方构建流程 + 环境适配）
+├── apply-ngx-lua-patches.sh               # 内置 ngx_lua 的下游补丁：按源码形态应用 / 跳过 / 中止（三平台共用）
 ├── ci-fix-yum-repos.sh                    # CentOS 7 EOL 后的 yum 换源（容器内先于构建运行）
 ├── ci-smoke-distro.sh                     # 目标发行版冒烟（CI smoke-distros job 在容器内运行）
 ├── smoke-test.sh                          # L1 冒烟编排：起多配置实例做 HTTP 级断言
 ├── benchmark.sh                           # L2 基准：ab 两场景吞吐 + 结果文件
+├── patches/README.md                      # 补丁清单与补丁管理记录（嵌入 Release 说明）
 ├── patches/proxy_connect_1311.patch       # proxy_connect 的 nginx 1.31+ 核心适配
 ├── patches/proxy_connect_module_1311.patch # proxy_connect 的模块侧适配
 ├── patches/resty-cli-portable.patch       # resty CLI 便携补丁（路径推导 + lua 搜索路径注入）
-├── patches/ngx_lua-flush-buf.patch         # ngx_lua flush buf 每请求一份（lua-nginx-module #2551）
+├── patches/ngx_lua-flush-buf.patch        # 下游源码修复：ngx_lua flush buf 每请求一份（#2551，临时）
 └── cache/                                 # 源码包缓存（git 忽略，离线构建用）
 ```

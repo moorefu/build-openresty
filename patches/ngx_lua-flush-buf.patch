@@ -1,6 +1,6 @@
 --- a/src/ngx_http_lua_common.h
 +++ b/src/ngx_http_lua_common.h
-@@ -655,6 +655,8 @@ typedef struct ngx_http_lua_ctx_s {
+@@ -655,6 +655,8 @@
      ngx_chain_t             *out;  /* buffered output chain for HTTP 1.0 */
      ngx_chain_t             *free_bufs;
      ngx_chain_t             *busy_bufs;
@@ -11,7 +11,7 @@
      ngx_chain_t             *filter_in_bufs;  /* for the body filter */
 --- a/src/ngx_http_lua_util.h
 +++ b/src/ngx_http_lua_util.h
-@@ -489,7 +489,9 @@ ngx_http_lua_cleanup_pending_operation(ngx_http_lua_co_ctx_t *coctx)
+@@ -489,7 +489,9 @@
  static ngx_inline ngx_chain_t *
  ngx_http_lua_get_flush_chain(ngx_http_request_t *r)
  {
@@ -22,9 +22,19 @@
  
      /*
       * The flush buf is deliberately NOT taken from ctx->free_bufs and
-@@ -498,18 +500,43 @@ ngx_http_lua_get_flush_chain(ngx_http_request_t *r)
+@@ -497,19 +499,41 @@
+      * write filter keeps it queued. If tagged, ngx_chain_update_chains() would
       * return it to ctx->free_bufs, and reusing it from there memzeros the
       * flush flag away, resulting in "zero size buf in writer t:1 r:0 f:0".
++     *
++     * It is allocated once per request and shared by every flush chain link
++     * of that request (#2551): allocating it per call made r->pool grow by
++     * sizeof(ngx_buf_t) on every ngx.flush() until the request ended. The buf
++     * holds no data, is never recycled and never enters ctx->free_bufs, so
++     * the reuse problem described above cannot recur. Several links may
++     * point to it at once (e.g. queued in r->out behind unsent data);
++     * ngx_chain_update_chains() drops such links without touching their
++     * buf, and ngx_alloc_chain_link() recycles the links via pool->chain.
       */
 +
      cl = ngx_alloc_chain_link(r->pool);
@@ -35,18 +45,6 @@
 -    cl->buf = ngx_calloc_buf(r->pool);
 -    if (cl->buf == NULL) {
 -        return NULL;
-+    /*
-+     * The flush buf is allocated once per request and shared by every flush
-+     * chain link of that request (lua-nginx-module #2551): allocating a buf
-+     * per call made r->pool grow by sizeof(ngx_buf_t) on every ngx.flush()
-+     * until the request ended. The buf is never modified after creation
-+     * (size 0, flush = 1, no tag) and never enters ctx->free_bufs, so the
-+     * reuse problem described above cannot recur. Several links may point to
-+     * it at once (ctx->busy_bufs, r->out); ngx_chain_update_chains() drops
-+     * such links without touching their buf, and ngx_alloc_chain_link()
-+     * recycles the links through pool->chain.
-+     */
-+
 +    ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
 +
 +    b = ctx ? ctx->flush_buf : NULL;
