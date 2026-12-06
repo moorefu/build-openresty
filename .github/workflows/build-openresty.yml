@@ -414,6 +414,9 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           name: OpenResty ${{ env.VERSION }} (build-openresty 下游发行版)
           tag_name: ${{ env.VERSION }}
+          # tag 必须指向实际构建的提交。不指定时 GitHub 把 tag 打在默认分支的 HEAD 上,
+          # 从非默认分支触发时就会指错 (Release 的源码归档与来源证明里的提交对不上)。
+          target_commitish: ${{ github.sha }}
           make_latest: "${{ inputs.make_latest }}"
           prerelease: ${{ inputs.prerelease }}
           body_path: release_body.md
